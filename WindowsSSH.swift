@@ -49,7 +49,7 @@ enum WindowsSSH {
                     let usage = OpenCodeUsage(turnTokens: row.turnTokens, sessionTokens: row.sessionTokens,
                                               providerID: row.providerID).labels
                     return Agent(id: row.id, label: row.label, nickname: row.nickname, model: row.model ?? "Unknown",
-                                 working: row.working, depth: row.depth, usage: usage)
+                                 status: row.working ? .working : .idle, depth: row.depth, usage: usage)
                 }
                 return Chat(id: chat.id, title: chat.title, agents: agents, harness: harness)
             })

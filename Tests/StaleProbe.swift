@@ -4,10 +4,53 @@ import Foundation
 @MainActor
 enum StaleProbe {
     static func main() async throws {
-        let store = ActivityStore()
+        let pi = Harness(rawValue: "Pi")
+        let mixed = DeviceSnapshot(chats: [
+            Chat(id: "first", title: "One", agents: [], harness: pi),
+            Chat(id: "second", title: "Two", agents: [], harness: .codex),
+            Chat(id: "third", title: "Three", agents: [], harness: pi),
+            Chat(id: "fourth", title: "Four", agents: [], harness: .openCode)
+        ])
+        precondition(mixed.harnessGroups.map(\.id) == [.codex, .openCode, pi])
+        precondition(mixed.harnessGroups.map { $0.chats.map(\.id) } == [["second"], ["fourth"], ["first", "third"]])
+        precondition(DeviceSnapshot().harnessGroups.isEmpty)
+        print("Harness groups preserve chat order, include custom sources and omit empty groups.")
+        let suite = "agent-activity-tests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ActivityStore(defaults: defaults)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let sample = #"{"updatedAt":"2026-12-09T00:00:00Z","chats":[{"id":"1","title":"Build","model":"demo","status":"working","tokens":150}]}"#
+        try Data(sample.utf8).write(to: file)
+        var local = CustomSource(harness: "Example", location: file.path)
+        try store.save(local)
+        let remote = CustomSource(device: "Studio", harness: "Example", kind: .https, location: "https://example.test/activity")
+        try store.save(remote)
+        let restored = ActivityStore(defaults: defaults)
+        precondition(restored.sources == [local, remote] && restored.devices.last?.rawValue == "Studio")
+        precondition(restored.harnesses.filter { $0.rawValue == "Example" }.count == 1)
+        precondition((try? restored.save(CustomSource(harness: "Example", location: "/tmp/another.json"))) == nil)
+        store.selectedDevice = Device(rawValue: "Studio")
+        store.remove(remote)
+        precondition(store.selectedDevice == nil)
+        store.harness = Harness(rawValue: "Example")
         store.setVisible(true)
         defer { store.setVisible(false) }
 
+        try await waitFor("local custom source") {
+            store.snapshot(.mac).chats.first?.title == "Build"
+        }
+        let old = local
+        local.harness = "Renamed"
+        try store.save(local)
+        precondition(store.harness == nil && store.snapshots[.custom(old)] == nil)
+        store.harness = Harness(rawValue: "Renamed")
+        try await waitFor("renamed source") { store.snapshot(.mac).chats.first?.harness == store.harness }
+        store.remove(local)
+        precondition(store.harness == nil && store.snapshots[.custom(local)] == nil)
+        precondition(ActivityStore(defaults: defaults).sources.isEmpty)
+        print("Custom sources passed persistence, duplicate, filter, edit and removal checks.")
         try await waitFor("initial Windows and Mac snapshots") {
             guard let windows = store.snapshots[.windows], case .connected = windows.state,
                   let mac = store.snapshots[.mac], case .connected = mac.state else { return false }
@@ -22,7 +65,7 @@ enum StaleProbe {
         precondition(store.feeds(.windows).isEmpty)
         store.harness = nil
         let initialUpdate = store.snapshots[.windows]?.updated
-        precondition(initialUpdate == WindowsReader.updated)
+        precondition(initialUpdate == MockWindowsReader.updated)
 
         try await waitFor("Windows failure and fresh Mac snapshot") {
             guard let windows = store.snapshots[.windows], case .unavailable(let reason) = windows.state,
@@ -33,19 +76,19 @@ enum StaleProbe {
         precondition(store.snapshots[.windows]?.chats.map(\.id) == ["windows-first"])
         print("Windows outage retained its last snapshot while Mac refreshed successfully.")
 
-        try await waitFor("slow Windows read to start") { WindowsReader.calls == 3 }
+        try await waitFor("slow Windows read to start") { MockWindowsReader.calls == 3 }
         store.setVisible(false)
-        try await waitFor("slow Windows read to cancel") { WindowsReader.slowReadCancelled }
+        try await waitFor("slow Windows read to cancel") { MockWindowsReader.slowReadCancelled }
         precondition(WindowsSSH.attempts == 1)
         precondition(store.snapshots[.windows]?.updated == initialUpdate)
         print("Suspending polling cancelled the in-flight Windows read.")
-        let recovered = ActivityStore()
+        let recovered = ActivityStore(defaults: defaults)
         recovered.setVisible(true)
         defer { recovered.setVisible(false) }
         try await waitFor("initial recovery and immediate retry") {
             recovered.snapshots[.windows]?.chats.first?.id == "recovered"
         }
-        precondition(WindowsSSH.attempts == 2 && WindowsReader.calls == 5)
+        precondition(WindowsSSH.attempts == 2 && MockWindowsReader.calls == 5)
         precondition(!recovered.recovering)
         print("An unavailable dashboard triggered recovery and an immediate successful retry.")
     }
@@ -70,7 +113,7 @@ private enum FixtureError: LocalizedError {
 }
 
 @MainActor
-enum WindowsReader {
+enum MockWindowsReader {
     static func shouldRecover(_ error: Error) -> Bool { true }
     static let updated = Date(timeIntervalSince1970: 1_796_786_861)
     private(set) static var calls = 0

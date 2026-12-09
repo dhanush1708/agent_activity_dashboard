@@ -42,7 +42,7 @@ actor AntigravityReader {
             let usage = try modelUsage(for: row, used: &usedDetails)
             let tokens = usage.tokens > 0 ? ["Current turn: \(usage.tokens.formatted()) tokens"] : []
             var result = [Agent(id: row.id, label: label, nickname: nil, model: usage.model ?? "Unknown",
-                                working: row.working, depth: depth, usage: tokens)]
+                                status: row.working ? .working : .idle, depth: depth, usage: tokens)]
             for child in (children[row.id] ?? []).sorted(by: { $0.updated > $1.updated }) {
                 result += try agents(for: child, depth: depth + 1)
             }

@@ -18,24 +18,28 @@ struct ActivitySourceMissing: LocalizedError {
     }
 }
 
-enum Harness: String, CaseIterable, Sendable {
-    case codex = "Codex"
-    case openCode = "OpenCode"
-    case claude = "Claude Code"
-    case antigravity = "Antigravity"
-    case applyPilot = "ApplyPilot"
+struct Harness: RawRepresentable, Hashable, Sendable {
+    let rawValue: String
+    static let codex = Harness(rawValue: "Codex")
+    static let openCode = Harness(rawValue: "OpenCode")
+    static let claude = Harness(rawValue: "Claude Code")
+    static let antigravity = Harness(rawValue: "Antigravity")
+    static let applyPilot = Harness(rawValue: "ApplyPilot")
+    static let builtIn: [Harness] = [.codex, .openCode, .claude, .antigravity, .applyPilot]
 }
 
 struct Chat: Identifiable, Sendable {
     let id: String
     let title: String
     let agents: [Agent]
+    let completedAgents: [Agent]
     let harness: Harness
 
-    init(id: String, title: String, agents: [Agent], harness: Harness = .codex) {
+    init(id: String, title: String, agents: [Agent], harness: Harness = .codex, completedAgents: [Agent] = []) {
         self.id = id
         self.title = title
         self.agents = agents
+        self.completedAgents = completedAgents
         self.harness = harness
     }
 }
@@ -45,7 +49,11 @@ struct Agent: Identifiable, Sendable {
     let label: String
     let nickname: String?
     let model: String
-    let working: Bool
+    enum Status: String, Sendable {
+        case working = "Working", waiting = "Waiting", idle = "Idle", completed = "Completed"
+    }
+    let status: Status
+    var working: Bool { status == .working }
     let depth: Int
     let usage: [String]
 }

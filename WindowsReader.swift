@@ -100,8 +100,8 @@ enum WindowsReader {
             let descendants = childRows(parentID: id, depth: depth + 1)
             let working = status == "working"
             let isWorker = kind == "worker"
-            let waiting = status == "waiting" || (isWorker && status == "idle")
-            guard working || waiting || !descendants.isEmpty else { return [] }
+            let waiting = status == "waiting"
+            guard working || waiting || (isWorker && status == "idle") || !descendants.isEmpty else { return [] }
 
             let label = root ? "Root agent" : self.label
             let nickname = taskName != nil && name != taskName && name != label ? name : nil
@@ -115,7 +115,7 @@ enum WindowsReader {
             }
             let displayModel = model.flatMap { $0.isEmpty ? nil : $0 } ?? "Unknown"
             let agent = Agent(id: id, label: label, nickname: nickname, model: displayModel,
-                              working: working, depth: depth, usage: usage)
+                              status: working ? .working : (waiting ? .waiting : .idle), depth: depth, usage: usage)
             return [agent] + descendants
         }
     }
@@ -134,7 +134,7 @@ enum WindowsReader {
                     details += " · \(cachedInput.formatted()) cached input tokens"
                 }
             }
-            return Agent(id: id, label: "Batch total", nickname: nil, model: "", working: false,
+            return Agent(id: id, label: "Batch total", nickname: nil, model: "", status: .idle,
                          depth: 0, usage: [details])
         }
     }

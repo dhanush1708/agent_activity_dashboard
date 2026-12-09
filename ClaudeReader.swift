@@ -155,7 +155,7 @@ actor ClaudeReader {
                 }
             }
             if branchActive { active = true }
-            if call.fromEarlierTurn && !branchActive { agents.removeSubrange(index...) }
+            if !branchActive { agents.removeSubrange(index...) }
         }
         return active
     }
@@ -206,7 +206,6 @@ actor ClaudeReader {
         var agentId: String?
         var background = false
         var finished = false
-        var fromEarlierTurn = false
         var totalTokens: Int?
     }
 
@@ -329,7 +328,6 @@ actor ClaudeReader {
             usage.removeAll(keepingCapacity: true)
             questions.removeAll(keepingCapacity: true)
             calls = calls.filter { $0.value.background && !$0.value.finished }
-            for id in Array(calls.keys) { calls[id]?.fromEarlierTurn = true }
         }
 
         private mutating func consumeAssistant(_ event: [String: Any], message: [String: Any],
@@ -372,7 +370,7 @@ actor ClaudeReader {
             let count = totalTokens ?? usage.values.reduce(0, +)
             let details = count > 0 ? ["Current turn: \(count.formatted()) tokens"] : []
             return Agent(id: id, label: label, nickname: nil, model: model ?? fallback ?? "Unknown",
-                         working: phase == .running, depth: depth, usage: details)
+                         status: phase == .running ? .working : (phase == .waiting ? .waiting : .idle), depth: depth, usage: details)
         }
 
         private static func timestamp(_ string: String?) -> Date? {

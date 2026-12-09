@@ -23,7 +23,7 @@ struct OpenCodeProbe {
                 for agent in chat.agents {
                     let indent = String(repeating: "  ", count: agent.depth)
                     let nickname = agent.nickname.map { " (\($0))" } ?? ""
-                    let state = agent.working ? "Working" : "Waiting"
+                    let state = agent.status.rawValue
                     print("\(indent)\(agent.label)\(nickname) | \(agent.model) | \(state) | \(agent.usage.joined(separator: " | "))")
                 }
             }
@@ -81,7 +81,7 @@ struct OpenCodeProbe {
         precondition(chats[0].title == "Untitled chat" && chats[0].agents.first?.model == "plain-model")
         let agents = chats[1].agents
         precondition(agents.map(\.id) == ["root", "child", "grandchild"])
-        precondition(agents.map(\.working) == [false, true, true])
+        precondition(agents.map(\.status) == [.idle, .working, .working])
         precondition(agents.map(\.depth) == [0, 1, 2])
         precondition(agents[0].model == "root-model")
         precondition(agents[0].usage == ["OpenCode Go", "Session total: 100 tokens"])

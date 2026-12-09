@@ -57,7 +57,7 @@ enum ClaudeProbe {
                          "message": ["content": [["type": "tool_result", "tool_use_id": "tool-1"]]]])
         try append(root, assistant("root-done", model: "claude-sonnet-4-6", stop: "end_turn", usage: [:]))
         let background = try await reader.read()
-        precondition(background.first?.agents.map(\.working) == [false, true])
+        precondition(background.first?.agents.map(\.status) == [.idle, .working])
 
         let finished = try JSONSerialization.data(withJSONObject:
             assistant("agent-done", model: "claude-haiku-4-5", stop: "end_turn", usage: [:]))
@@ -72,7 +72,7 @@ enum ClaudeProbe {
         try append(root, assistant("question", model: "claude-sonnet-4-6", stop: "tool_use", usage: [:],
                                    content: [["type": "tool_use", "name": "AskUserQuestion", "id": "question-1"]]))
         let waiting = try await reader.read()
-        precondition(waiting.first?.agents.map(\.working) == [false])
+        precondition(waiting.first?.agents.map(\.status) == [.waiting])
         try register(now.addingTimeInterval(-60))
         let stale = try await reader.read()
         precondition(stale.isEmpty)

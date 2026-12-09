@@ -3,20 +3,32 @@ import SwiftUI
 struct ActivityView: View {
     @ObservedObject var store: ActivityStore
 
-    enum Scope: String, CaseIterable, Identifiable {
-        case all = "All devices"
-        case mac = "Mac"
-        case windows = "Windows"
-
-        var id: String { rawValue }
-
-        var devices: [Device] {
-            switch self {
-            case .all: return Device.allCases
-            case .mac: return [.mac]
-            case .windows: return [.windows]
-            }
+    private func addButton(_ page: SettingsPage, _ title: String) -> some View {
+        Button { store.showSettings(page) } label: {
+            Image(systemName: "plus.circle").font(.system(size: 16, weight: .medium))
         }
+        .buttonStyle(.plain)
+        .foregroundStyle(.indigo)
+        .accessibilityLabel(title)
+        .help(title)
+    }
+
+    private var devicePicker: some View {
+        Picker("Devices", selection: $store.selectedDevice) {
+            Text("All devices").tag(nil as Device?)
+            ForEach(store.devices) { device in
+                Text(device.rawValue).tag(Optional(device))
+            }
+        }.labelsHidden()
+    }
+
+    private var harnessPicker: some View {
+        Picker("Harnesses", selection: $store.harness) {
+            Text("All harnesses").tag(nil as Harness?)
+            ForEach(store.harnesses, id: \.self) { harness in
+                Text(harness.rawValue).tag(Optional(harness))
+            }
+        }.labelsHidden()
     }
 
     var body: some View {
@@ -33,28 +45,36 @@ struct ActivityView: View {
                         .font(.system(size: 25, weight: .semibold))
                         .accessibilityAddTraits(.isHeader)
                     Spacer()
-                    Picker("Devices", selection: $store.scope) {
-                        ForEach(Scope.allCases) { scope in
-                            Text(scope.rawValue).tag(scope)
+                    ViewThatFits(in: .horizontal) {
+                        devicePicker.pickerStyle(.segmented).fixedSize()
+                        devicePicker.pickerStyle(.menu).frame(maxWidth: 215)
+                    }
+                    .id(store.devices)
+                    addButton(.device, "Add device")
+                    Divider().frame(height: 18)
+                    Button { store.showSettings(.overview) } label: {
+                        Image(systemName: "gearshape").font(.system(size: 16))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Settings")
+                    .help("Settings (⌘,)")
+                }
+
+                HStack(spacing: 9) {
+                    ViewThatFits(in: .horizontal) {
+                        harnessPicker.pickerStyle(.segmented).fixedSize()
+                        harnessPicker.pickerStyle(.menu).frame(maxWidth: 300)
+                    }
+                    .id(store.harnesses)
+                    addButton(.harness, "Add harness")
+                    Spacer(minLength: 0)
+                }
+
+                if store.visibleDevices.count <= 2 {
+                    HStack(spacing: 10) {
+                        ForEach(store.visibleDevices) { device in
+                            deviceCard(device, snapshot: store.snapshot(device))
                         }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .fixedSize()
-                }
-
-                Picker("Harnesses", selection: $store.harness) {
-                    Text("All harnesses").tag(nil as Harness?)
-                    ForEach(Harness.allCases, id: \.self) { harness in
-                        Text(harness.rawValue).tag(Optional(harness))
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-
-                HStack(spacing: 10) {
-                    ForEach(store.scope.devices) { device in
-                        deviceCard(device, snapshot: store.snapshot(device))
                     }
                 }
             }
@@ -67,7 +87,10 @@ struct ActivityView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    ForEach(store.scope.devices) { device in
+                    ForEach(store.visibleDevices) { device in
+                        if store.visibleDevices.count > 2 {
+                            deviceCard(device, snapshot: store.snapshot(device))
+                        }
                         deviceSection(device, snapshot: store.snapshot(device))
                     }
                 }
@@ -106,6 +129,7 @@ struct ActivityView: View {
                     .foregroundStyle(.indigo)
                     .accessibilityHidden(true)
                 Text(device.rawValue)
+                    .lineLimit(1)
                     .font(.subheadline.weight(.semibold))
                 Spacer(minLength: 4)
                 HStack(spacing: 5) {
@@ -160,12 +184,32 @@ struct ActivityView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .activityCard(corner: 11)
             } else {
-                ForEach(snapshot.chats) { chat in
-                    let stale = store.feeds(device).contains { feed in
-                        if feed.harnesses.contains(chat.harness), case .unavailable = store.snapshots[feed]?.state { return true }
-                        return false
+                VStack(alignment: .leading, spacing: 20) {
+                    ForEach(snapshot.harnessGroups) { group in
+                        let stale = store.feeds(device).contains { feed in
+                            guard feed.harnesses.contains(group.id),
+                                  case .unavailable = store.snapshots[feed]?.state else { return false }
+                            return true
+                        }
+                        VStack(alignment: .leading, spacing: 9) {
+                            if store.harness == nil {
+                                HStack(spacing: 8) {
+                                    Text(group.id.rawValue)
+                                        .font(.headline)
+                                        .foregroundStyle(.indigo)
+                                    Text(group.chats.count == 1 ? "1 chat" : "\(group.chats.count) chats")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    Rectangle().fill(.primary.opacity(0.1)).frame(height: 1)
+                                }
+                                .accessibilityElement(children: .combine)
+                                .accessibilityAddTraits(.isHeader)
+                            }
+                            ForEach(group.chats) { chat in
+                                ChatCard(chat: chat, stale: stale, showHarness: store.harness != nil)
+                            }
+                        }
                     }
-                    ChatCard(chat: chat, stale: stale)
                 }
             }
         }
@@ -185,6 +229,7 @@ struct ActivityView: View {
 private struct ChatCard: View {
     let chat: Chat
     let stale: Bool
+    let showHarness: Bool
 
     var body: some View {
         let agents = chat.agents.filter { !$0.isBatchTotal }
@@ -200,10 +245,13 @@ private struct ChatCard: View {
                         .accessibilityAddTraits(.isHeader)
                         .help(chat.title)
                     Spacer(minLength: 0)
-                    Text(chat.harness.rawValue)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .fixedSize()
+                    if showHarness {
+                        Text(chat.harness.rawValue)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1).frame(maxWidth: 130, alignment: .trailing)
+                            .help(chat.harness.rawValue)
+                    }
                     if stale { Text("Stale").font(.caption).foregroundStyle(.orange) }
                     Text(agents.count == 1 ? "1 agent" : "\(agents.count) agents")
                         .font(.caption.monospacedDigit())
@@ -230,6 +278,18 @@ private struct ChatCard: View {
             ForEach(chat.agents) { agent in
                 Divider().padding(.horizontal, 14)
                 AgentRow(agent: agent)
+            }
+            if !chat.completedAgents.isEmpty {
+                Divider().padding(.horizontal, 14)
+                DisclosureGroup("Completed (\(chat.completedAgents.count))") {
+                    ForEach(chat.completedAgents) { agent in
+                        AgentRow(agent: agent)
+                    }
+                }
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
             }
         }
         .activityCard(corner: 12)
@@ -264,7 +324,7 @@ private struct AgentRow: View {
 
                     if !agent.isBatchTotal {
                         let tint: Color = agent.working ? .green : .secondary
-                        Label(agent.working ? "Working" : "Waiting", systemImage: "circle.fill")
+                        Label(agent.status.rawValue, systemImage: "circle.fill")
                             .font(.caption.weight(.medium))
                             .labelStyle(StatusLabelStyle(tint: tint))
                     }

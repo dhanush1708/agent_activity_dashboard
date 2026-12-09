@@ -70,7 +70,7 @@ actor OpenCodeReader {
                 let label = depth == 0 ? "Root agent" : row.title ?? row.agent ?? "Sub-agent"
                 let nickname = depth > 0 && row.agent != label ? row.agent : nil
                 agents.append(Agent(id: row.id, label: label, nickname: nickname,
-                                    model: row.model ?? "Unknown", working: row.working,
+                                    model: row.model ?? "Unknown", status: row.working ? .working : .idle,
                                     depth: depth, usage: row.usage.labels))
                 for child in children[row.id] ?? [] {
                     try append(child, depth: depth + 1)

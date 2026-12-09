@@ -2,6 +2,8 @@
 
 A native SwiftUI window for following coding agents on a Mac and an optional Windows PC. See which chats are working, which agents are waiting, and how many tokens a turn has used. Filter by device and harness independently.
 
+Completed Mac Codex agents are collapsed under **Completed** while the chat is active. Expand the section to inspect them. **Waiting** means a blocking wait is outstanding (for example, a Codex input request or an agent wait), or a connected source explicitly reports a wait. **Idle** can appear on a parent with active children or an inactive ApplyPilot worker.
+
 **macOS 14+** · **Local by default** · **No Mac web server, login item, or browser**
 
 | Activity source | Mac | Windows |
@@ -32,6 +34,42 @@ mkdir -p "$HOME/Applications"
 ditto "build/Agent Activity Dashboard.app" "$HOME/Applications/Agent Activity Dashboard.app"
 open "$HOME/Applications/Agent Activity Dashboard.app"
 ```
+
+## Add a harness or device without rebuilding
+
+Click **+** beside the harness filter, or use **Settings…** (⌘,) → **Add Harness**. Settings also lists your saved sources for editing or removal. Removing a source stops its polling and leaves its files and installed extensions intact.
+
+- **Pi on this Mac** — Choose **Pi (local extension)**, click **Install Pi Extension**, save the source, and restart Pi or use `/reload`. Start a prompt to see it appear. Installation is opt-in and preserves existing files. See the [Pi integration notes](integrations/pi/README.md) for manual setup and removal.
+- **Another local harness** — Have its adapter write an activity snapshot to a JSON file. Select **Local JSON File** and choose that file. A native transcript or SQLite database needs an adapter first.
+- **Another computer** — Click **+** beside the device filter. Supply a name, harness and a trusted HTTPS endpoint returning the same snapshot. To add more feeds, select the device under **Add Harness**. Each device and harness pair has one source. A custom endpoint is read-only and does not use the built-in Windows SSH recovery.
+
+Choose **Test Connection**, then **Save Source**. The dashboard stores your settings in local macOS preferences. Keep secrets out of paths and URLs. HTTPS sources use a direct GET without stored credentials, redirects, query strings or fragments.
+
+### Snapshot contract
+
+Return UTF-8 JSON with an ISO 8601 timestamp and a `chats` array. Keep IDs stable across refreshes. Use `working` or `waiting` for active entries and publish an empty array when idle. Children use the same fields recursively. Supply a nonnegative integer `tokens` only when current-turn usage is known.
+
+```json
+{
+  "updatedAt": "2026-12-09T00:00:00Z",
+  "chats": [{
+    "id": "build",
+    "title": "Check the build",
+    "status": "working",
+    "model": "example-model",
+    "tokens": 150,
+    "agents": [{
+      "id": "lint",
+      "taskName": "Lint sources",
+      "name": "River",
+      "status": "waiting",
+      "model": "example-model"
+    }]
+  }]
+}
+```
+
+Write local snapshots to a temporary file and rename it into place. A generic feed is authoritative until replaced, so clear finished chats. The Pi adapter uses a heartbeat and expires abandoned snapshots after 30 seconds.
 
 ## Connect a Windows PC
 

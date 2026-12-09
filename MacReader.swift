@@ -16,14 +16,15 @@ actor MacReader {
         let roots = (children[nil] ?? []).sorted { $0.updated > $1.updated }
         var usedRollouts = Set<String>()
 
-        func agentList(_ row: ThreadRow, depth: Int, rootTurn: String?) throws -> [Agent] {
+        var completed: [Agent] = []
+        func agentList(_ row: ThreadRow, depth: Int) throws -> [Agent] {
             try Task.checkCancellation()
-            var working = row.status == "inProgress"
+            var status: Agent.Status = row.status == "inProgress" ? .working : (row.status == "completed" ? .completed : .idle)
             var model = row.model
             var usage: [String] = []
 
             if let turn = row.turn, let start = row.start,
-               working || turn == rootTurn || row.rootTurn == rootTurn {
+               status == .working {
                 usedRollouts.insert(row.id)
                 var rollout = rollouts[row.id] ?? Rollout(path: row.path, turn: turn, start: start)
                 if rollout.path != row.path || rollout.turn != turn || rollout.start != start {
@@ -31,27 +32,32 @@ actor MacReader {
                 }
                 try rollout.read(end: row.end)
                 rollouts[row.id] = rollout
-                working = working && !rollout.finished && rollout.waits.isEmpty
+                if let terminal = rollout.terminal { status = terminal }
+                else if !rollout.waits.isEmpty { status = .waiting }
                 model = rollout.model ?? model
                 if let total = rollout.total {
                     usage = ["Current turn: \(total.formatted()) tokens"]
                 }
             }
 
-            let label = depth == 0 ? "Root agent" : row.task ?? "Sub-agent"
+            let label = row.parent == nil ? "Root agent" : row.task ?? "Sub-agent"
             let agent = Agent(id: row.id, label: label, nickname: row.nickname,
-                              model: model ?? "Unknown", working: working, depth: depth, usage: usage)
-            var result = [agent]
+                              model: model ?? "Unknown", status: status, depth: depth, usage: usage)
+            let active = status == .working || status == .waiting
+            if status == .completed { completed.append(agent) }
+            var result = active ? [agent] : []
             for child in children[row.id] ?? [] {
-                result += try agentList(child, depth: depth + 1, rootTurn: rootTurn)
+                result += try agentList(child, depth: active ? depth + 1 : depth)
             }
             return result
         }
 
         var chats: [Chat] = []
         for root in roots {
-            let agents = try agentList(root, depth: 0, rootTurn: root.turn)
-            chats.append(Chat(id: root.id, title: root.title, agents: agents))
+            completed.removeAll()
+            let agents = try agentList(root, depth: 0)
+            guard !agents.isEmpty else { continue }
+            chats.append(Chat(id: root.id, title: root.title, agents: agents, completedAgents: completed))
         }
         rollouts = rollouts.filter { usedRollouts.contains($0.key) }
         return chats
@@ -67,7 +73,6 @@ actor MacReader {
         let model: String?
         let updated: Int64
         let turn: String?
-        let rootTurn: String?
         let status: String?
         let start: UInt64?
         let end: UInt64?
@@ -133,7 +138,7 @@ actor MacReader {
             SELECT t.id, tree.parent,
                    COALESCE(NULLIF(t.name, ''), NULLIF(t.title, ''), 'Untitled chat'),
                    t.rollout_path, t.agent_path, t.agent_role, t.agent_nickname, t.model,
-                   t.updated_at_ms, turn.turn_id, turn.root_turn_id, turn.status,
+                   t.updated_at_ms, turn.turn_id, turn.status,
                    turn.rollout_byte_offset, turn.rollout_end_byte_offset
             FROM tree
             JOIN state.threads t ON t.id = tree.id
@@ -167,8 +172,8 @@ actor MacReader {
                 let task = value(4)?.split(separator: "/").last.map(String.init) ?? value(5)
                 rows.append(ThreadRow(id: id, parent: value(1), title: title, path: path, task: task,
                                       nickname: value(6), model: value(7), updated: sqlite3_column_int64(statement, 8),
-                                      turn: value(9), rootTurn: value(10), status: value(11),
-                                      start: offset(12), end: offset(13)))
+                                      turn: value(9), status: value(10),
+                                      start: offset(11), end: offset(12)))
             }
             step = sqlite3_step(statement)
         }
@@ -188,7 +193,7 @@ actor MacReader {
         var total: Int?
         var waits = Set<String>()
         var observedTurn = false
-        var finished = false
+        var terminal: Agent.Status?
 
         init(path: String, turn: String, start: UInt64) {
             self.path = path
@@ -256,9 +261,9 @@ actor MacReader {
                 if event == "task_started" {
                     observedTurn = eventTurn == turn
                 } else if eventTurn == turn && (event == "task_complete" || event == "turn_aborted") {
-                    finished = true
+                    terminal = event == "task_complete" ? .completed : .idle
                 }
-            case "response_item" where observedTurn && !finished:
+            case "response_item" where observedTurn && terminal == nil:
                 guard let item = payload["type"] as? String,
                       let id = payload["call_id"] as? String else { return }
                 if item == "function_call_output" {

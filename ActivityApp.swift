@@ -1,9 +1,10 @@
 import AppKit
 import SwiftUI
 
-enum Device: String, CaseIterable, Identifiable {
-    case mac = "Mac"
-    case windows = "Windows"
+struct Device: RawRepresentable, Identifiable, Hashable, Sendable {
+    let rawValue: String
+    static let mac = Device(rawValue: "Mac")
+    static let windows = Device(rawValue: "Windows")
 
     var id: String { rawValue }
     var symbol: String { self == .mac ? "laptopcomputer" : "desktopcomputer" }
@@ -21,15 +22,36 @@ struct DeviceSnapshot {
     var state = State.checking
     var chats: [Chat] = []
     var updated: Date?
+
+    struct Group: Identifiable {
+        let id: Harness
+        let chats: [Chat]
+    }
+
+    var harnessGroups: [Group] {
+        let groups = Dictionary(grouping: chats, by: \.harness)
+        return groups.map { Group(id: $0.key, chats: $0.value) }
+            .sorted { $0.id.rawValue.localizedStandardCompare($1.id.rawValue) == .orderedAscending }
+    }
 }
 
-enum Feed: String, CaseIterable {
+enum Feed: Hashable {
     case mac, windows, openCode, claude, antigravity, remote, remoteAntigravity
+    case custom(CustomSource)
+
+    static let builtIn: [Feed] = [.mac, .windows, .openCode, .claude, .antigravity, .remote, .remoteAntigravity]
+
+    var traceName: String {
+        if case .custom = self { return "custom" }
+        return String(describing: self)
+    }
     var device: Device {
-        self == .windows || self == .remote || self == .remoteAntigravity ? .windows : .mac
+        if case .custom(let source) = self { return Device(rawValue: source.device) }
+        return self == .windows || self == .remote || self == .remoteAntigravity ? .windows : .mac
     }
     var harnesses: [Harness] {
         switch self {
+        case .custom(let source): [Harness(rawValue: source.harness)]
         case .mac: [.codex]
         case .windows: [.codex, .applyPilot]
         case .openCode: [.openCode]
@@ -44,7 +66,105 @@ enum Feed: String, CaseIterable {
 @MainActor
 final class ActivityStore: ObservableObject {
     @Published private(set) var snapshots: [Feed: DeviceSnapshot] = [:]
-    @Published var scope = ActivityView.Scope.all
+    @Published var selectedDevice: Device?
+    @Published private(set) var sources: [CustomSource] = []
+    var showSettings: (SettingsPage) -> Void = { _ in }
+    private let defaults: UserDefaults
+    private let settingsKey = "activitySources.v1"
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        if let data = defaults.data(forKey: settingsKey),
+           let saved = try? JSONDecoder().decode([CustomSource].self, from: data) {
+            for source in saved where !sources.contains(where: { $0.id == source.id }) {
+                if (try? validate(source)) != nil { sources.append(source) }
+            }
+        }
+    }
+
+    var devices: [Device] {
+        var result: [Device] = [.mac, .windows]
+        for source in sources {
+            let device = Device(rawValue: source.device)
+            if !result.contains(device) { result.append(device) }
+        }
+        return result
+    }
+
+    var visibleDevices: [Device] { selectedDevice.map { [$0] } ?? devices }
+
+    var harnesses: [Harness] {
+        var result = Harness.builtIn
+        for source in sources {
+            let name = Harness(rawValue: source.harness)
+            if !result.contains(name) { result.append(name) }
+        }
+        return result
+    }
+
+    private var activeFeeds: [Feed] {
+        Feed.builtIn.filter { $0.device == .mac || windowsEnabled } + sources.map(Feed.custom)
+    }
+
+    func validate(_ source: CustomSource) throws {
+        func reject(_ message: String) -> NSError {
+            NSError(domain: "ActivitySources", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+        }
+        for (name, reserved) in [(source.device, "All devices"), (source.harness, "All harnesses")] {
+            guard (1...48).contains(name.count), name == name.trimmingCharacters(in: .whitespacesAndNewlines),
+                  name.rangeOfCharacter(from: .controlCharacters) == nil,
+                  name.caseInsensitiveCompare(reserved) != .orderedSame else {
+                throw reject("Use a name of 1 to 48 characters without leading or trailing spaces.")
+            }
+        }
+        let other = sources.filter { $0.id != source.id }
+        for (name, names) in [(source.device, ["Mac", "Windows"] + other.map(\.device)),
+                              (source.harness, Harness.builtIn.map(\.rawValue) + other.map(\.harness))] {
+            if let canonical = names.first(where: { $0 != name && $0.caseInsensitiveCompare(name) == .orderedSame }) {
+                throw reject("Use the existing spelling “\(canonical)” to keep results together.")
+            }
+        }
+        guard source.kind == .https || source.device == "Mac" else {
+            throw reject("Choose an HTTPS feed for a remote device.")
+        }
+        guard !Feed.builtIn.contains(where: { feed in
+            (feed.device == .mac || windowsEnabled) && feed.device.rawValue == source.device &&
+            feed.harnesses.contains(Harness(rawValue: source.harness))
+        }), !other.contains(where: { $0.device == source.device && $0.harness == source.harness }) else {
+            throw reject("This device already has that harness. Edit the existing source or choose another name.")
+        }
+        guard !other.contains(where: { $0.kind == source.kind && (source.kind == .pi || $0.location == source.location) }) else {
+            throw reject("This source is already connected.")
+        }
+        try CustomReader.validate(source)
+    }
+
+    func save(_ source: CustomSource) throws {
+        try validate(source)
+        var next = sources
+        if let index = next.firstIndex(where: { $0.id == source.id }) { next[index] = source }
+        else { next.append(source) }
+        replaceSources(next)
+    }
+
+    func remove(_ source: CustomSource) {
+        replaceSources(sources.filter { $0.id != source.id })
+    }
+
+    private func replaceSources(_ next: [CustomSource]) {
+        guard let encoded = try? JSONEncoder().encode(next) else { return }
+        defaults.set(encoded, forKey: settingsKey)
+        let visible = !polls.isEmpty
+        for old in sources where !next.contains(old) {
+            let feed = Feed.custom(old)
+            polls.removeValue(forKey: feed)?.cancel()
+            snapshots.removeValue(forKey: feed)
+        }
+        sources = next
+        if let selectedDevice, !devices.contains(selectedDevice) { self.selectedDevice = nil }
+        if let harness, !harnesses.contains(harness) { self.harness = nil }
+        if visible { startPolling() }
+    }
     @Published var harness: Harness?
     @Published private(set) var recovering = false
 
@@ -72,14 +192,13 @@ final class ActivityStore: ObservableObject {
     }
 
     func feeds(_ device: Device) -> [Feed] {
-        if device == .windows && !windowsEnabled { return [] }
-        return Feed.allCases.filter { feed in
+        return activeFeeds.filter { feed in
             feed.device == device && (harness.map { feed.harnesses.contains($0) } ?? true)
         }
     }
 
     func snapshot(_ device: Device) -> DeviceSnapshot {
-        if device == .windows && !windowsEnabled { return DeviceSnapshot(state: .notConfigured) }
+        if device == .windows && !windowsEnabled && feeds(device).isEmpty { return DeviceSnapshot(state: .notConfigured) }
         let sources = feeds(device)
         var result = DeviceSnapshot()
         var failures: [String] = []
@@ -109,17 +228,7 @@ final class ActivityStore: ObservableObject {
     func setVisible(_ visible: Bool) {
         if visible && polls.isEmpty {
             trace("polling resumed")
-            for source in Feed.allCases where source != .remoteAntigravity && (source.device == .mac || windowsEnabled) {
-                polls[source] = Task { [weak self] in
-                    let clock = ContinuousClock()
-                    var deadline = clock.now
-                    while !Task.isCancelled {
-                        await self?.refresh(source)
-                        repeat { deadline += .seconds(3) } while deadline < clock.now
-                        do { try await clock.sleep(until: deadline) } catch { break }
-                    }
-                }
-            }
+            startPolling()
         } else if !visible && !polls.isEmpty {
             for task in polls.values { task.cancel() }
             polls.removeAll()
@@ -129,11 +238,32 @@ final class ActivityStore: ObservableObject {
         }
     }
 
+    private func startPolling() {
+        for source in activeFeeds where source != .remoteAntigravity && polls[source] == nil {
+            polls[source] = Task { [weak self] in
+                let clock = ContinuousClock()
+                var deadline = clock.now
+                while !Task.isCancelled {
+                    await self?.refresh(source)
+                    repeat { deadline += .seconds(3) } while deadline < clock.now
+                    do { try await clock.sleep(until: deadline) } catch { break }
+                }
+            }
+        }
+    }
+
+#if AGENT_ACTIVITY_TEST_BUILD
+    private typealias DashboardReader = MockWindowsReader
+#else
+    private typealias DashboardReader = WindowsReader
+#endif
+
     private func refresh(_ source: Feed) async {
-        trace("read \(source.rawValue)")
+        trace("read \(source.traceName)")
         do {
             let result: (chats: [Chat], updated: Date)
             switch source {
+            case .custom(let custom): result = try await CustomReader.snapshot(custom)
             case .mac: result = (try await macReader.read(), Date())
             case .openCode: result = (try await openCodeReader.read(), Date())
             case .claude: result = (try await claudeReader.read(), Date())
@@ -146,19 +276,19 @@ final class ActivityStore: ObservableObject {
                         guard let outcome = remote[kind] else { throw URLError(.cannotParseResponse) }
                         let chats = try outcome.get()
                         snapshots[feed] = DeviceSnapshot(state: .connected, chats: chats, updated: Date())
-                        trace("received \(feed.rawValue): \(chats.count) chats")
+                        trace("received \(feed.traceName): \(chats.count) chats")
                     } catch {
                         snapshots[feed, default: DeviceSnapshot()].state = .unavailable(error.localizedDescription)
-                        trace("failed \(feed.rawValue): \(error.localizedDescription)")
+                        trace("failed \(feed.traceName): \(error.localizedDescription)")
                     }
                 }
                 return
             case .windows:
                 do {
-                    result = try await WindowsReader.read()
+                    result = try await DashboardReader.read()
                 } catch {
                     try Task.checkCancellation()
-                    guard windowsRecoveryEnabled, WindowsReader.shouldRecover(error),
+                    guard windowsRecoveryEnabled, DashboardReader.shouldRecover(error),
                           ContinuousClock.now >= nextRecovery else { throw error }
                     nextRecovery = ContinuousClock.now.advanced(by: .seconds(60))
                     snapshots[.windows, default: DeviceSnapshot()].state = .unavailable(error.localizedDescription)
@@ -167,13 +297,13 @@ final class ActivityStore: ObservableObject {
                     trace("checking dashboard over SSH")
                     try await WindowsSSH.recover()
                     try Task.checkCancellation()
-                    result = try await WindowsReader.read()
+                    result = try await DashboardReader.read()
                 }
             }
             try Task.checkCancellation()
             if source == .windows { nextRecovery = .now }
             snapshots[source] = DeviceSnapshot(state: .connected, chats: result.chats, updated: result.updated)
-            trace("received \(source.rawValue): \(result.chats.count) chats")
+            trace("received \(source.traceName): \(result.chats.count) chats")
         } catch {
             if Task.isCancelled { return }
             let state: DeviceSnapshot.State = error is ActivitySourceMissing && snapshots[source]?.updated == nil
@@ -183,7 +313,7 @@ final class ActivityStore: ObservableObject {
             if source == .remote {
                 snapshots[.remoteAntigravity, default: DeviceSnapshot()].state = .unavailable(error.localizedDescription)
             }
-            trace("failed \(source.rawValue): \(error.localizedDescription)")
+            trace("failed \(source.traceName): \(error.localizedDescription)")
         }
     }
 }
@@ -204,6 +334,7 @@ final class ActivityApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private static let name = "Agent Activity Dashboard"
     private let store = ActivityStore()
     private var window: NSWindow?
+    private var settingsWindow: NSWindow?
     private var isClosing = false
     private var isMinimizing = false
     private var isHiding = false
@@ -217,6 +348,7 @@ final class ActivityApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        store.showSettings = { [weak self] page in self?.openSettings(page) }
         installMenu()
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 760, height: 660),
@@ -280,6 +412,7 @@ final class ActivityApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         trace("native windowWillClose")
+        settingsWindow?.close()
         isClosing = true
         updateVisibility()
     }
@@ -307,15 +440,38 @@ final class ActivityApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
     }
 
+    @objc private func settingsAction() { openSettings(.overview) }
+
+    private func openSettings(_ page: SettingsPage) {
+        let panel = settingsWindow ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 550),
+                                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        panel.title = "Settings"
+        panel.isReleasedWhenClosed = false
+        panel.contentViewController = NSHostingController(rootView: SettingsView(store: store, initial: page))
+        if settingsWindow == nil { panel.center() }
+        settingsWindow = panel
+        panel.makeKeyAndOrderFront(nil)
+    }
+
     private func installMenu() {
         let menu = NSMenu()
         let appItem = NSMenuItem()
         let windowItem = NSMenuItem()
         menu.addItem(appItem)
+        let editItem = NSMenuItem()
+        menu.addItem(editItem)
+        let edit = NSMenu(title: "Edit")
+        editItem.submenu = edit
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         menu.addItem(windowItem)
 
         let appMenu = NSMenu(title: Self.name)
         appItem.submenu = appMenu
+        appMenu.addItem(withTitle: "Settings…", action: #selector(settingsAction), keyEquivalent: ",").target = self
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Hide \(Self.name)", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit \(Self.name)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")

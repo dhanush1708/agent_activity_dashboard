@@ -11,7 +11,7 @@ enum WindowsReaderTests {
         precondition(chat.title == "Example chat")
         precondition(chat.agents.map(\.id) == ["root", "first", "nested", "second"])
         precondition(chat.agents.map(\.depth) == [0, 1, 2, 1])
-        precondition(chat.agents.map(\.working) == [false, true, false, true])
+        precondition(chat.agents.map(\.status) == [.waiting, .working, .waiting, .working])
         precondition(chat.agents.map(\.label) == ["Root agent", "Check source", "Compare logs", "Write notes"])
         precondition(chat.agents[1].nickname == "Ada")
         precondition(chat.agents[1].model == "gpt-6.2-sol")
@@ -26,7 +26,7 @@ enum WindowsReaderTests {
         precondition(batch.agents[0].usage == ["850 tokens · 2 attempts with usage · 30 cached input tokens"])
         precondition(batch.agents[1].depth == 0 && batch.agents[1].nickname == "Worker 1")
         precondition(batch.agents[1].usage == ["700 tokens in last reported attempt"])
-        precondition(!batch.agents[2].working && batch.agents[2].usage == ["0 tokens in last reported attempt"])
+        precondition(batch.agents[2].status == .idle && batch.agents[2].usage == ["0 tokens in last reported attempt"])
         precondition(populated.chats[2].agents.count == 1)
         precondition(populated.chats[2].agents[0].usage == ["No usage reported yet"])
 
