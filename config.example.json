@@ -1,0 +1,5 @@
+{
+  "host": "windows-pc.example-tailnet.ts.net",
+  "user": "your-windows-username",
+  "dashboardPath": "agent-activity/dashboard.py"
+}

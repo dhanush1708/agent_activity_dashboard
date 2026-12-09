@@ -1,0 +1,9 @@
+/build/
+/config.local.json
+/windows/allowed-peers.txt
+*.app/
+*.log
+.DS_Store
+__pycache__/
+.env
+.env.*
