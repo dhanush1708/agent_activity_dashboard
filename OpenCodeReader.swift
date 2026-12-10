@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SQLite3
 
@@ -29,13 +30,26 @@ struct OpenCodeUsage: Sendable {
 
 actor OpenCodeReader {
     private let database: URL
+    // While any OpenCode process runs on this Mac, the durable session status is trusted as
+    // recorded. When no OpenCode process exists, every busy row is a leftover from an exited
+    // process and Working is suppressed immediately. Injected for fixture tests; without an
+    // injection this defaults to scanning the local process table.
+    private let openCodeAlive: (@Sendable () -> Bool)?
 
-    init(database: URL? = nil) {
+    init(database: URL? = nil, openCodeAlive: (@Sendable () -> Bool)? = nil) {
+        self.database = database ?? OpenCodeReader.defaultDatabase
+        self.openCodeAlive = openCodeAlive ?? OpenCodeReader.processLiveness
+    }
+
+    /// The local store path, also used by the live diagnosis probe.
+    static var defaultDatabase: URL {
         let dataHome = ProcessInfo.processInfo.environment["XDG_DATA_HOME"].flatMap {
             $0.hasPrefix("/") ? URL(fileURLWithPath: $0, isDirectory: true) : nil
         } ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/share")
-        self.database = database ?? dataHome.appendingPathComponent("opencode/opencode.db")
+        return dataHome.appendingPathComponent("opencode/opencode.db")
     }
+
+    private static let processLiveness: @Sendable () -> Bool = { ProcessProbe.isAnyRunning }
 
     func read() throws -> [Chat] {
         try Task.checkCancellation()
@@ -47,6 +61,11 @@ actor OpenCodeReader {
             throw StoreError(message: "Could not open the local session database.")
         }
         sqlite3_busy_timeout(connection, 150)
+
+        // A killed or exited process leaves its busy rows behind in the durable database. With no
+        // live OpenCode process on this Mac no session can be working, so skip the store entirely
+        // instead of holding phantoms for the freshness fallback below.
+        if let openCodeAlive, !openCodeAlive() { return [] }
 
         let modernColumns = try columns("session_v2", in: connection)
         let modern = !modernColumns.isEmpty
@@ -125,19 +144,19 @@ actor OpenCodeReader {
             // foreground run starts, while time_idle stays NULL until the run completes. A plain
             // "time_suspended IS NULL" filter therefore hides every active session. Accept such a
             // near-start suspension marker while busy remains authoritative; a genuine suspension
-            // is stamped well after busy, and a killed run stops receiving time_updated.
+            // is stamped well after busy. Busy rows only count as Working while their session has
+            // recent activity: a killed run stops receiving time_updated, and busy rows without a
+            // suspension marker must not stay Working forever. Process liveness (checked in
+            // read()) removes busy rows immediately once the last OpenCode process exits.
             let cutoff = Int64(Date().addingTimeInterval(-600).timeIntervalSince1970 * 1_000)
-            let validModern = """
-                \(column("time_archived")) IS NULL AND (
-                    \(column("time_suspended")) IS NULL
-                        OR (\(column("time_suspended")) <= \(column("time_busy")) + 1
-                            AND \(column("time_updated")) >= \(cutoff))
-                )
-                """
+            let fresh = columns.contains("time_updated")
+                ? " AND \(column("time_updated")) >= \(cutoff)" : ""
             working = """
                 SELECT s.id, s.time_busy
                 FROM \(table) s
-                WHERE \(validModern) AND s.time_busy > COALESCE(s.time_idle, 0)
+                WHERE \(column("time_archived")) IS NULL AND s.time_busy > COALESCE(s.time_idle, 0)\(fresh)
+                    AND (\(column("time_suspended")) IS NULL
+                        OR \(column("time_suspended")) <= \(column("time_busy")) + 1)
                 """
         } else {
             // Older OpenCode versions leave interrupted messages in the database. A recent
@@ -248,5 +267,54 @@ actor OpenCodeReader {
         let fields = (try? JSONSerialization.jsonObject(with: Data(model.utf8))) as? [String: Any]
         return (fields?["id"] as? String ?? fields?["modelID"] as? String,
                 fields?["providerID"] as? String)
+    }
+}
+
+/// Counts live OpenCode processes on this Mac. OpenCode keeps its session status in durable
+/// SQLite, so a killed or crashed run can leave `time_busy` newer than `time_idle` with no
+/// suspension marker; only a live OpenCode process can actually be working. The CLI and the
+/// desktop app both run as an `opencode`-named binary. Enumeration failure fails open and keeps
+/// the database-only behavior, so a genuine session is never lost to a probe error.
+enum ProcessProbe {
+    static var isAnyRunning: Bool {
+        let count = count()
+        // A negative count means the process table could not be read; assume a process lives.
+        return count != 0
+    }
+
+    static func count() -> Int {
+        let expected = proc_listallpids(nil, 0)
+        guard expected > 0 else { return -1 }
+        var pids = [pid_t](repeating: 0, count: Int(expected) + 16)
+        let bytes = Int32(pids.count * MemoryLayout<pid_t>.stride)
+        let listed = pids.withUnsafeMutableBufferPointer { buffer in
+            proc_listallpids(buffer.baseAddress, bytes)
+        }
+        guard listed > 0 else { return -1 }
+        let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        var matches = 0
+        for pid in pids.prefix(Int(listed)) {
+            var info = proc_bsdinfo()
+            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+                  info.pbi_status != SZOMB else { continue }
+            if matchesOpenCode(pid) { matches += 1 }
+        }
+        return matches
+    }
+
+    private static func matchesOpenCode(_ pid: pid_t) -> Bool {
+        // p_comm truncates to MAXCOMLEN bytes, so prefer the full executable path and fall back to
+        // the short name. Either check matching is enough to keep the database status authoritative.
+        var path = [CChar](repeating: 0, count: 4 * 1_024)
+        if proc_pidpath(pid, &path, UInt32(path.count)) > 0,
+           String(cString: path).lowercased().contains("opencode") {
+            return true
+        }
+        var name = [CChar](repeating: 0, count: 2 * Int(MAXCOMLEN))
+        if proc_name(pid, &name, UInt32(name.count)) > 0,
+           String(cString: name).lowercased().contains("opencode") {
+            return true
+        }
+        return false
     }
 }
