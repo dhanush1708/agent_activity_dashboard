@@ -121,10 +121,23 @@ actor OpenCodeReader {
         let hasStatus = columns.contains("time_busy") && columns.contains("time_idle")
         let working: String
         if hasStatus {
+            // OpenCode 2.4.5 stamps time_suspended at, or one millisecond after, time_busy when a
+            // foreground run starts, while time_idle stays NULL until the run completes. A plain
+            // "time_suspended IS NULL" filter therefore hides every active session. Accept such a
+            // near-start suspension marker while busy remains authoritative; a genuine suspension
+            // is stamped well after busy, and a killed run stops receiving time_updated.
+            let cutoff = Int64(Date().addingTimeInterval(-600).timeIntervalSince1970 * 1_000)
+            let validModern = """
+                \(column("time_archived")) IS NULL AND (
+                    \(column("time_suspended")) IS NULL
+                        OR (\(column("time_suspended")) <= \(column("time_busy")) + 1
+                            AND \(column("time_updated")) >= \(cutoff))
+                )
+                """
             working = """
                 SELECT s.id, s.time_busy
                 FROM \(table) s
-                WHERE \(validSession) AND s.time_busy > COALESCE(s.time_idle, 0)
+                WHERE \(validModern) AND s.time_busy > COALESCE(s.time_idle, 0)
                 """
         } else {
             // Older OpenCode versions leave interrupted messages in the database. A recent

@@ -36,6 +36,9 @@ struct OpenCodeProbe {
         defer { try? FileManager.default.removeItem(at: directory) }
 
         let modern = try Fixture(directory.appendingPathComponent("modern.db"))
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        let fresh = now - 5_000
+        let childBusy = now - 40_000
         try modern.execute("""
             PRAGMA journal_mode = WAL;
             CREATE TABLE session (id TEXT PRIMARY KEY);
@@ -53,33 +56,40 @@ struct OpenCodeProbe {
             );
             CREATE INDEX session_message_session_time_created_id_idx
               ON session_message (session_id, time_created, id);
-            INSERT INTO session_v2 VALUES
+            INSERT INTO session_v2 (id, parent_id, title, agent, model, time_created, time_updated,
+              time_busy, time_idle, time_archived, time_suspended, tokens_input, tokens_output,
+              tokens_reasoning, tokens_cache_read, tokens_cache_write) VALUES
               ('root', NULL, 'Waiting parent', 'build', '{"id":"root-model","providerID":"opencode-go"}',
-               1, 120, 20, 50, NULL, NULL, 100, 0, 0, 0, 0),
+               \(now - 7_000), \(now - 6_000), \(now - 7_000), \(now - 6_000), NULL, NULL, 100, 0, 0, 0, 0),
               ('child', 'root', 'Run checks', 'general', '{"id":"child-model","providerID":"openai"}',
-               2, 140, 100, 99, NULL, NULL, 100, 10, 5, 40, 3),
+               \(childBusy - 1_000), \(fresh), \(childBusy), NULL, NULL, NULL, 100, 10, 5, 40, 3),
               ('grandchild', 'child', NULL, NULL, NULL,
-               3, 140, 110, NULL, NULL, NULL, 0, 0, 0, 0, 0),
+               \(childBusy), \(fresh), \(now - 30_000), NULL, NULL, NULL, 0, 0, 0, 0, 0),
               ('archived', 'root', 'Archived', NULL, NULL,
-               4, 160, 100, NULL, 120, NULL, 0, 0, 0, 0, 0),
+               \(now - 11_000), \(now - 10_000), \(now - 11_000), NULL, \(now - 10_000), NULL, 0, 0, 0, 0, 0),
               ('suspended', 'root', 'Suspended', NULL, NULL,
-               5, 160, 100, NULL, NULL, 120, 0, 0, 0, 0, 0),
+               \(now - 61_000), \(fresh), \(now - 60_000), NULL, NULL, \(now - 10_000), 0, 0, 0, 0, 0),
               ('finished', 'root', 'Finished at start', NULL, NULL,
-               6, 160, 100, 100, NULL, NULL, 0, 0, 0, 0, 0),
+               \(now - 31_000), \(fresh), \(now - 30_000), \(now - 20_000), NULL, NULL, 0, 0, 0, 0, 0),
               ('active', NULL, NULL, 'build', 'plain-model',
-               7, 150, 140, NULL, NULL, NULL, 0, 0, 0, 0, 0);
+               \(now - 51_000), \(fresh), \(now - 50_000), NULL, NULL, NULL, 0, 0, 0, 0, 0),
+              ('marker', NULL, 'Foreground GLM run', 'glm', 'plain-model',
+               \(now - 51_000), \(fresh), \(now - 50_000), NULL, NULL, \(now - 50_000) + 1, 0, 0, 0, 0, 0),
+              ('killed', NULL, 'Killed run', NULL, NULL,
+               \(now - 661_000), \(now - 660_000), \(now - 660_000), NULL, NULL, \(now - 660_000) + 1, 0, 0, 0, 0, 0);
             INSERT INTO session_message VALUES
-              ('m1', 'child', 'assistant', 1, 99, 99, '{"tokens":{"input":100}}'),
-              ('m2', 'child', 'assistant', 2, 100, 110, '{"tokens":{"input":7,"output":3,"reasoning":5,"cache":{"read":3,"write":2}}}'),
-              ('m3', 'child', 'compaction', 3, 110, 120, '{"tokens":{"input":9,"output":2}}'),
-              ('m4', 'child', 'user', 4, 120, 120, '{"tokens":{"input":500}}');
+              ('m1', 'child', 'assistant', 1, \(childBusy - 1_000), \(childBusy - 1_000), '{"tokens":{"input":100}}'),
+              ('m2', 'child', 'assistant', 2, \(childBusy), \(childBusy), '{"tokens":{"input":7,"output":3,"reasoning":5,"cache":{"read":3,"write":2}}}'),
+              ('m3', 'child', 'compaction', 3, \(childBusy + 10_000), \(childBusy + 10_000), '{"tokens":{"input":9,"output":2}}'),
+              ('m4', 'child', 'user', 4, \(childBusy + 20_000), \(childBusy + 20_000), '{"tokens":{"input":500}}');
             """)
         let reader = OpenCodeReader(database: modern.url)
         let chats = try await reader.read()
-        precondition(chats.map(\.id) == ["active", "root"])
+        precondition(chats.map(\.id) == ["active", "marker", "root"])
         precondition(chats.allSatisfy { $0.harness == .openCode })
         precondition(chats[0].title == "Untitled chat" && chats[0].agents.first?.model == "plain-model")
-        let agents = chats[1].agents
+        precondition(chats[1].title == "Foreground GLM run" && chats[1].agents.first?.status == .working)
+        let agents = chats[2].agents
         precondition(agents.map(\.id) == ["root", "child", "grandchild"])
         precondition(agents.map(\.status) == [.idle, .working, .working])
         precondition(agents.map(\.depth) == [0, 1, 2])
@@ -90,12 +100,11 @@ struct OpenCodeProbe {
         precondition(agents[1].usage == ["Current turn: 31 tokens", "Session total: 158 tokens"])
         precondition(agents[2].label == "Sub-agent" && agents[2].model == "Unknown" && agents[2].usage.isEmpty)
 
-        try modern.execute("UPDATE session_v2 SET time_idle = 170 WHERE time_busy IS NOT NULL")
+        try modern.execute("UPDATE session_v2 SET time_idle = \(now) WHERE time_busy IS NOT NULL")
         let finished = try await reader.read()
         precondition(finished.isEmpty)
 
         let legacy = try Fixture(directory.appendingPathComponent("legacy.db"))
-        let now = Int64(Date().timeIntervalSince1970 * 1_000)
         let stale = now - 660_000
         try legacy.execute("""
             CREATE TABLE session (
