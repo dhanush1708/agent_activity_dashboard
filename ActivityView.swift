@@ -52,6 +52,10 @@ struct ActivityView: View {
                     .id(store.devices)
                     addButton(.device, "Add device")
                     Divider().frame(height: 18)
+                    Button { store.reload() } label: {
+                        Label("Reload", systemImage: "arrow.clockwise")
+                    }
+                    .help("Refresh activity now (⌘R)")
                     Button { store.showSettings(.overview) } label: {
                         Image(systemName: "gearshape").font(.system(size: 16))
                     }

@@ -67,7 +67,8 @@ enum StaleProbe {
         let initialUpdate = store.snapshots[.windows]?.updated
         precondition(initialUpdate == MockWindowsReader.updated)
 
-        try await waitFor("Windows failure and fresh Mac snapshot") {
+        store.reload()
+        try await waitFor("manual reload with Windows failure and fresh Mac snapshot", timeout: .seconds(1)) {
             guard let windows = store.snapshots[.windows], case .unavailable(let reason) = windows.state,
                   let mac = store.snapshots[.mac], case .connected = mac.state else { return false }
             return reason == "Fixture Windows outage" && mac.chats.first?.id == "mac-2"
@@ -77,11 +78,17 @@ enum StaleProbe {
         print("Windows outage retained its last snapshot while Mac refreshed successfully.")
 
         try await waitFor("slow Windows read to start") { MockWindowsReader.calls == 3 }
+        store.reload()
+        try await Task.sleep(for: .milliseconds(100))
+        precondition(MockWindowsReader.calls == 3)
         store.setVisible(false)
         try await waitFor("slow Windows read to cancel") { MockWindowsReader.slowReadCancelled }
         precondition(WindowsSSH.attempts == 1)
         precondition(store.snapshots[.windows]?.updated == initialUpdate)
-        print("Suspending polling cancelled the in-flight Windows read.")
+        store.reload()
+        try await Task.sleep(for: .milliseconds(100))
+        precondition(MockWindowsReader.calls == 3)
+        print("Reload starts immediately, skips in-flight reads and does nothing while hidden.")
         let recovered = ActivityStore(defaults: defaults)
         recovered.setVisible(true)
         defer { recovered.setVisible(false) }
@@ -93,8 +100,8 @@ enum StaleProbe {
         print("An unavailable dashboard triggered recovery and an immediate successful retry.")
     }
 
-    private static func waitFor(_ milestone: String, _ test: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(6)
+    private static func waitFor(_ milestone: String, timeout: Duration = .seconds(6), _ test: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + timeout
         while !test() {
             guard ContinuousClock.now < deadline else { throw ProbeError.timeout(milestone) }
             try await Task.sleep(for: .milliseconds(20))

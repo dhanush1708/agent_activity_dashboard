@@ -158,6 +158,7 @@ final class ActivityStore: ObservableObject {
         for old in sources where !next.contains(old) {
             let feed = Feed.custom(old)
             polls.removeValue(forKey: feed)?.cancel()
+            readingFeeds.remove(feed)
             snapshots.removeValue(forKey: feed)
         }
         sources = next
@@ -173,6 +174,7 @@ final class ActivityStore: ObservableObject {
     private let claudeReader = ClaudeReader()
     private let antigravityReader = AntigravityReader()
     private var polls: [Feed: Task<Void, Never>] = [:]
+    private var readingFeeds = Set<Feed>()
     private var nextRecovery = ContinuousClock.now
 
     private var windowsEnabled: Bool {
@@ -232,10 +234,20 @@ final class ActivityStore: ObservableObject {
         } else if !visible && !polls.isEmpty {
             for task in polls.values { task.cancel() }
             polls.removeAll()
+            readingFeeds.removeAll()
             if windowsEnabled { WindowsSSH.stopReading() }
             recovering = false
             trace("polling suspended")
         }
+    }
+
+    func reload() {
+        guard !polls.isEmpty else { return }
+        trace("manual reload")
+        for source in Array(polls.keys) where !readingFeeds.contains(source) {
+            polls.removeValue(forKey: source)?.cancel()
+        }
+        startPolling()
     }
 
     private func startPolling() {
@@ -244,12 +256,20 @@ final class ActivityStore: ObservableObject {
                 let clock = ContinuousClock()
                 var deadline = clock.now
                 while !Task.isCancelled {
-                    await self?.refresh(source)
+                    await self?.poll(source)
                     repeat { deadline += .seconds(3) } while deadline < clock.now
                     do { try await clock.sleep(until: deadline) } catch { break }
                 }
             }
         }
+    }
+
+    private func poll(_ source: Feed) async {
+        guard !Task.isCancelled else { return }
+        readingFeeds.insert(source)
+        await refresh(source)
+        // A cancelled poll may have been replaced by a new one for this feed.
+        if !Task.isCancelled { readingFeeds.remove(source) }
     }
 
 #if AGENT_ACTIVITY_TEST_BUILD
@@ -440,6 +460,8 @@ final class ActivityApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
     }
 
+    @objc private func reloadAction() { store.reload() }
+
     @objc private func settingsAction() { openSettings(.overview) }
 
     private func openSettings(_ page: SettingsPage) {
@@ -466,6 +488,11 @@ final class ActivityApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let viewItem = NSMenuItem()
+        menu.addItem(viewItem)
+        let view = NSMenu(title: "View")
+        viewItem.submenu = view
+        view.addItem(withTitle: "Reload", action: #selector(reloadAction), keyEquivalent: "r").target = self
         menu.addItem(windowItem)
 
         let appMenu = NSMenu(title: Self.name)
